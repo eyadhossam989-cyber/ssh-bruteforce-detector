@@ -6,6 +6,10 @@ Rule 1  BRUTE_FORCE            >= fail_threshold failed logins from the same
 Rule 2  SUCCESS_AFTER_FAILURES an accepted login preceded, inside the window,
                                by >= success_fail_threshold failures from the
                                same IP or against the same user.
+Rule 3  SLOW_BRUTE_FORCE       (optional, off by default) >= slow_threshold
+                               failures from one source IP within the much longer
+                               `slow_window_seconds`, for attackers who pace their
+                               attempts to stay under Rule 1.
 
 Every alert carries a human-readable `reason` and the log line numbers that
 support it, so an analyst can trace the alert back to raw evidence.
@@ -25,6 +29,8 @@ class DetectorConfig:
     fail_threshold: int = 5
     success_fail_threshold: int | None = None  # None -> same as fail_threshold
     keys: tuple = KEYS
+    slow_threshold: int | None = None          # None -> Rule 3 is off
+    slow_window_seconds: int = 6 * 3600
 
     def __post_init__(self):
         if self.window_seconds <= 0:
@@ -33,6 +39,11 @@ class DetectorConfig:
             raise ValueError("fail_threshold must be >= 1")
         if self.success_fail_threshold is not None and self.success_fail_threshold < 1:
             raise ValueError("success_fail_threshold must be >= 1")
+        if self.slow_threshold is not None:
+            if self.slow_threshold < 1:
+                raise ValueError("slow_threshold must be >= 1")
+            if self.slow_window_seconds <= self.window_seconds:
+                raise ValueError("slow_window_seconds must be longer than window_seconds")
         bad = set(self.keys) - set(KEYS)
         if bad or not self.keys:
             raise ValueError(f"keys must be a non-empty subset of {KEYS}")
@@ -52,55 +63,67 @@ ALERT_COLUMNS = ["alert_id", "type", "severity", "key_type", "key", "start", "en
                  "distinct_ips", "src_ips", "reason", "evidence_lines"]
 
 
-def _severity_for_breach(peak: int, cfg: DetectorConfig) -> str:
-    return "HIGH" if peak >= 3 * cfg.fail_threshold else "MEDIUM"
+def _severity_for_breach(peak: int, threshold: int) -> str:
+    return "HIGH" if peak >= 3 * threshold else "MEDIUM"
+
+
+def _find_bursts(fails: pd.DataFrame, rule: str, key_type: str, window_s: int, threshold: int) -> list[dict]:
+    """Return one alert per burst in which `key_type` reaches `threshold` failures in `window_s`."""
+    alerts = []
+    win = pd.Timedelta(seconds=window_s)
+    for key, g in fails.groupby(key_type, sort=False):
+        if len(g) < threshold:
+            continue
+        g = g.sort_values(["timestamp", "line_no"], kind="stable")
+        counts = (g.set_index("timestamp")["line_no"]
+                    .rolling(f"{window_s}s", closed="both").count()
+                    .to_numpy())
+        hit = counts >= threshold
+        if not hit.any():
+            continue
+        times, peaks = g["timestamp"][hit].reset_index(drop=True), counts[hit]
+        # breach points no more than one window apart belong to the same incident
+        incident = (times.diff() > win).cumsum().to_numpy()
+        for i in np.unique(incident):
+            t = times[incident == i]
+            peak = int(peaks[incident == i].max())
+            ev = g[(g["timestamp"] >= t.iloc[0] - win) & (g["timestamp"] <= t.iloc[-1])]
+            alerts.append({
+                "type": rule,
+                "severity": _severity_for_breach(peak, threshold),
+                "key_type": key_type, "key": key,
+                "start": ev["timestamp"].min(), "end": ev["timestamp"].max(),
+                "peak_failures_in_window": peak, "failure_count": len(ev),
+                "distinct_users": ev["user"].nunique(),
+                "distinct_ips": ev["src_ip"].nunique(),
+                "src_ips": sorted(ev["src_ip"].unique()),
+                "reason": (f"{peak} failed logins within {window_s}s "
+                           f"(threshold {threshold}) for {key_type}={key}; "
+                           f"{len(ev)} failures in burst across {ev['user'].nunique()} "
+                           f"user(s) and {ev['src_ip'].nunique()} IP(s)"),
+                "evidence_lines": ev["line_no"].drop_duplicates().tolist(),
+            })
+    return alerts
 
 
 def detect_bruteforce(events: pd.DataFrame, cfg: DetectorConfig) -> list[dict]:
     """Rule 1: threshold breaches using a pandas time-based rolling count."""
-    alerts = []
     fails = events[events["result"] == "FAILURE"]
-    if fails.empty:
-        return alerts
-    win = pd.Timedelta(seconds=cfg.window_seconds)
+    alerts = []
     for key_type in cfg.keys:
-        for key, g in fails.groupby(key_type, sort=False):
-            g = g.sort_values(["timestamp", "line_no"], kind="stable")
-            counts = (g.set_index("timestamp")["line_no"]
-                        .rolling(f"{cfg.window_seconds}s", closed="both").count()
-                        .to_numpy())
-            breach = g[counts >= cfg.fail_threshold].assign(_count=counts[counts >= cfg.fail_threshold])
-            if breach.empty:
-                continue
-            # merge consecutive breach points into one incident per burst
-            groups, cur = [], [breach.iloc[0]]
-            for _, row in breach.iloc[1:].iterrows():
-                if row["timestamp"] - cur[-1]["timestamp"] <= win:
-                    cur.append(row)
-                else:
-                    groups.append(cur)
-                    cur = [row]
-            groups.append(cur)
-            for inc in groups:
-                first_ts, last_ts = inc[0]["timestamp"], inc[-1]["timestamp"]
-                peak = int(max(r["_count"] for r in inc))
-                ev = g[(g["timestamp"] >= first_ts - win) & (g["timestamp"] <= last_ts)]
-                alerts.append({
-                    "type": "BRUTE_FORCE",
-                    "severity": _severity_for_breach(peak, cfg),
-                    "key_type": key_type, "key": key,
-                    "start": ev["timestamp"].min(), "end": ev["timestamp"].max(),
-                    "peak_failures_in_window": peak, "failure_count": len(ev),
-                    "distinct_users": ev["user"].nunique(),
-                    "distinct_ips": ev["src_ip"].nunique(),
-                    "src_ips": sorted(ev["src_ip"].unique()),
-                    "reason": (f"{peak} failed logins within {cfg.window_seconds}s "
-                               f"(threshold {cfg.fail_threshold}) for {key_type}={key}; "
-                               f"{len(ev)} failures in burst across {ev['user'].nunique()} "
-                               f"user(s) and {ev['src_ip'].nunique()} IP(s)"),
-                    "evidence_lines": ev["line_no"].tolist(),
-                })
+        alerts += _find_bursts(fails, "BRUTE_FORCE", key_type, cfg.window_seconds, cfg.fail_threshold)
     return alerts
+
+
+def detect_slow_bruteforce(events: pd.DataFrame, cfg: DetectorConfig, already_flagged=()) -> list[dict]:
+    """Rule 3: the same count over a long window, per source IP only.
+
+    IPs that Rule 1 already reported are skipped so one attack is not listed twice.
+    """
+    if cfg.slow_threshold is None:
+        return []
+    fails = events[(events["result"] == "FAILURE") & ~events["src_ip"].isin(list(already_flagged))]
+    return _find_bursts(fails, "SLOW_BRUTE_FORCE", "src_ip", cfg.slow_window_seconds, cfg.slow_threshold)
 
 
 def detect_success_after_failures(events: pd.DataFrame, cfg: DetectorConfig) -> list[dict]:
@@ -129,14 +152,17 @@ def detect_success_after_failures(events: pd.DataFrame, cfg: DetectorConfig) -> 
                 continue
             ts, g = hit
             lo, hi = np.searchsorted(ts, lo_t, "left"), np.searchsorted(ts, hi_t, "right")
+            if hi - lo < cfg.sf_threshold:
+                continue
             prior = g.iloc[lo:hi]
             prior = prior[prior["line_no"] < s.line_no]  # failure must precede the success in the log
             if len(prior) >= cfg.sf_threshold:
                 matched.append(f"{key_type}={getattr(s, key_type)} ({len(prior)} failures)")
                 parts.append(prior)
         if matched:
-            evidence = pd.concat(parts).drop_duplicates("line_no")
-            lines = sorted(evidence["line_no"].tolist()) + [int(s.line_no)]
+            evidence = pd.concat(parts)
+            evidence = evidence[~evidence.index.duplicated()]  # same event matched by IP and user
+            lines = sorted(set(evidence["line_no"].tolist())) + [int(s.line_no)]
             alerts.append({
                 "type": "SUCCESS_AFTER_FAILURES", "severity": "CRITICAL",
                 "key_type": "src_ip", "key": s.src_ip,
@@ -158,7 +184,10 @@ def run_detection(events: pd.DataFrame, cfg: DetectorConfig | None = None) -> pd
     cfg = cfg or DetectorConfig()
     if events.empty:
         return pd.DataFrame(columns=ALERT_COLUMNS)
-    alerts = detect_bruteforce(events, cfg) + detect_success_after_failures(events, cfg)
+    alerts = detect_bruteforce(events, cfg)
+    seen = {a["key"] for a in alerts if a["key_type"] == "src_ip"}
+    alerts += detect_slow_bruteforce(events, cfg, seen)
+    alerts += detect_success_after_failures(events, cfg)
     if not alerts:
         return pd.DataFrame(columns=ALERT_COLUMNS)
     df = pd.DataFrame(alerts).sort_values(["start", "type"], kind="stable").reset_index(drop=True)

@@ -22,6 +22,9 @@ def main(argv=None) -> int:
     d.add_argument("--window", type=int, default=300, help="window in seconds (default 300)")
     d.add_argument("--threshold", type=int, default=5, help="failures in window to alert (default 5)")
     d.add_argument("--success-threshold", type=int, default=None, help="failures before a success (default = --threshold)")
+    d.add_argument("--slow-threshold", type=int, default=None,
+                   help="also flag slow attacks: failures from one IP in the long window (off by default)")
+    d.add_argument("--slow-window", type=int, default=21600, help="long window in seconds (default 21600 = 6 h)")
     d.add_argument("--keys", nargs="+", default=["src_ip", "user"], choices=["src_ip", "user"])
     d.add_argument("--out", default="output", help="output directory")
 
@@ -36,6 +39,8 @@ def main(argv=None) -> int:
 
     sub.add_parser("evaluate", help="run the full evaluation (see evaluate.py)")
     a = ap.parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")  # a Windows console cannot show every character
 
     try:
         if a.cmd == "generate":
@@ -49,11 +54,12 @@ def main(argv=None) -> int:
 
         events, stats, malformed = parse_file(a.log, year=a.year)
         if a.cmd == "detect":
-            cfg = DetectorConfig(a.window, a.threshold, a.success_threshold, tuple(a.keys))
+            cfg = DetectorConfig(a.window, a.threshold, a.success_threshold, tuple(a.keys),
+                                 a.slow_threshold, a.slow_window)
             alerts = run_detection(events, cfg)
             paths = export_alerts(alerts, a.out)
             report = build_case_report(alerts, events, stats, malformed, cfg, a.log)
-            (Path(a.out) / "case_report.md").write_text(report)
+            (Path(a.out) / "case_report.md").write_text(report, encoding="utf-8")
             print(f"parsed {stats['auth_events']} auth events ({stats['malformed']} malformed lines skipped)")
             print(f"{len(alerts)} alerts -> {paths['csv']}, {paths['json']}, {a.out}/case_report.md")
             if not alerts.empty:
