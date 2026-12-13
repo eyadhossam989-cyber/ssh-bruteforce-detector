@@ -1,0 +1,10 @@
+Nov  1 02:00:00 srv01 sshd-session[812]: Accepted publickey for alice from 198.51.100.7 port 50100 ssh2: ED25519 SHA256:examplefingerprint
+Nov  1 02:05:01 srv01 CRON[900]: pam_unix(cron:session): session opened for user root
+Nov  1 03:00:00 srv01 sshd-session[1001]: Failed password for root from 203.0.113.5 port 40001 ssh2
+Nov  1 03:00:20 srv01 sshd-session[1001]: message repeated 5 times: [ Failed password for root from 203.0.113.5 port 40001 ssh2]
+Nov  1 03:10:00 srv01 sshd[1002]: Failed password for invalid user  from 203.0.113.6 port 40002 ssh2
+Nov  1 03:10:05 srv01 sshd[1002]: Failed password for invalid user two words from 203.0.113.6 port 40003 ssh2
+Nov  1 03:10:10 srv01 sshd[1002]: Failed password for invalid user x from 198.51.100.7 from 203.0.113.6 port 40004 ssh2
+2026-11-01T03:10:15.120000+02:00 srv01 sshd[1002]: Failed password for root from 203.0.113.6 port 40005 ssh2
+2026-11-01T03:10:20.480000+02:00 srv01 sshd[1002]: Failed password for root from 203.0.113.6 port 40006 ssh2
+2026-11-01T03:10:25.900000+02:00 srv01 sshd[1002]: Accepted password for root from 203.0.113.6 port 40007 ssh2

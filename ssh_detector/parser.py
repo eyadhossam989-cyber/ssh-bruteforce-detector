@@ -5,9 +5,17 @@ Supported event lines (sshd):
     Accepted password|publickey for <user> from <ip> port <port> ssh2
     Invalid user <user> from <ip> [port <port>]
 
-Other well-formed sshd lines (e.g. "Server listening ...") are counted as
-*ignored*. Lines that do not look like syslog/sshd at all, or that have an
-impossible timestamp / invalid IP, are recorded as *malformed* with a reason.
+Variants seen on real servers and also supported:
+    * process name "sshd-session" (OpenSSH 9.8 and later) as well as "sshd"
+    * ISO 8601 timestamps (2026-11-01T03:12:45.123456+02:00) as well as the
+      traditional "Nov  1 03:12:45"
+    * "message repeated N times: [ <message> ]" (rsyslog), expanded to N events
+    * user names that are empty or contain spaces
+
+Other well-formed lines (e.g. "Server listening ...", or lines from CRON/sudo
+that share auth.log) are counted as *ignored*. Lines that do not look like
+syslog at all, or that have an impossible timestamp / invalid IP, are recorded
+as *malformed* with a reason.
 """
 from __future__ import annotations
 
@@ -22,21 +30,27 @@ MONTHS = {m: i for i, m in enumerate(
     ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], start=1)}
 
-# Syslog prefix: "Nov  1 03:12:45 srv01 sshd[1234]: <message>"
-LINE_RE = re.compile(
-    r"^(?P<mon>[A-Z][a-z]{2})\s+(?P<day>\d{1,2})\s+(?P<time>\d{2}:\d{2}:\d{2})\s+"
-    r"(?P<host>\S+)\s+sshd\[(?P<pid>\d+)\]:\s+(?P<msg>.*)$"
-)
-# Message patterns
+# Timestamp: traditional syslog "Nov  1 03:12:45" or ISO 8601 (no year / with year)
+_TS = (r"^(?:(?P<mon>[A-Z][a-z]{2})\s+(?P<day>\d{1,2})\s+(?P<time>\d{2}:\d{2}:\d{2})"
+       r"|(?P<iso>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?)(?:Z|[+-]\d{2}:?\d{2})?)\s+")
+# Full prefix: "<timestamp> srv01 sshd[1234]: <message>"
+LINE_RE = re.compile(_TS + r"(?P<host>\S+)\s+sshd(?:-session)?\[(?P<pid>\d+)\]:\s(?P<msg>.*)$")
+# A valid syslog line written by some other program (CRON, sudo, systemd-logind ...)
+OTHER_RE = re.compile(_TS + r"\S+\s+(?!sshd\b)[\w./()-]+(?:\[\d+\])?:\s")
+REPEAT_RE = re.compile(r"^message repeated (?P<n>\d+) times: \[ ?(?P<msg>.*?)\]?$")
+MAX_REPEAT = 10_000  # sanity limit for one "message repeated" line
+# Message patterns. The user name is chosen by the attacker and may be empty or
+# contain spaces, even text such as "x from 192.0.2.1". The greedy ".*" makes the
+# LAST " from <ip>" win, so a crafted name cannot put the blame on another address.
 FAILED_RE = re.compile(
-    r"^Failed (?P<method>\S+) for (?P<invalid>invalid user )?(?P<user>\S+) "
-    r"from (?P<ip>\S+) port (?P<port>\d+)"
+    r"^Failed (?P<method>\S+) for (?P<invalid>invalid user )?(?P<user>.*) "
+    r"from (?P<ip>\S+) port (?P<port>\d+)(?= |$)"
 )
 ACCEPTED_RE = re.compile(
-    r"^Accepted (?P<method>\S+) for (?P<user>\S+) from (?P<ip>\S+) port (?P<port>\d+)"
+    r"^Accepted (?P<method>\S+) for (?P<user>.*) from (?P<ip>\S+) port (?P<port>\d+)(?= |$)"
 )
 INVALID_RE = re.compile(
-    r"^Invalid user (?P<user>\S+) from (?P<ip>\S+)(?: port (?P<port>\d+))?"
+    r"^Invalid user (?P<user>.*) from (?P<ip>\S+)(?: port (?P<port>\d+))?$"
 )
 
 COLUMNS = ["line_no", "timestamp", "host", "pid", "event", "result", "method",
@@ -73,26 +87,39 @@ def parse_lines(lines, year: int = 2026):
 
         m = LINE_RE.match(raw)
         if not m:
-            malformed.append((line_no, "not a syslog sshd line", raw))
+            if OTHER_RE.match(raw):
+                stats["ignored"] += 1
+            else:
+                malformed.append((line_no, "not a syslog sshd line", raw))
             continue
 
         # ---- timestamp validation ------------------------------------------------
-        mon = MONTHS.get(m["mon"])
-        if mon is None:
-            malformed.append((line_no, f"unknown month '{m['mon']}'", raw))
-            continue
-        if prev_month is not None and mon < prev_month and prev_month - mon > 6:
-            cur_year += 1  # Dec -> Jan rollover
         try:
-            hh, mm, ss = (int(x) for x in m["time"].split(":"))
-            ts = datetime(cur_year, mon, int(m["day"]), hh, mm, ss)
+            if m["iso"]:
+                # already has a year; the server's local clock time is kept
+                ts = datetime.fromisoformat(m["iso"].split(".")[0])
+            else:
+                mon = MONTHS.get(m["mon"])
+                if mon is None:
+                    malformed.append((line_no, f"unknown month '{m['mon']}'", raw))
+                    continue
+                hh, mm, ss = (int(x) for x in m["time"].split(":"))
+                rollover = prev_month is not None and prev_month - mon > 6  # Dec -> Jan
+                ts = datetime(cur_year + rollover, mon, int(m["day"]), hh, mm, ss)
+                cur_year += rollover
+                prev_month = mon
         except ValueError as exc:
             malformed.append((line_no, f"invalid timestamp ({exc})", raw))
             continue
-        prev_month = mon
 
         # ---- message classification ---------------------------------------------
-        msg = m["msg"]
+        msg, repeat = m["msg"], 1
+        rm = REPEAT_RE.match(msg)
+        if rm:
+            msg, repeat = rm["msg"].rstrip(), int(rm["n"])
+            if not 1 <= repeat <= MAX_REPEAT:
+                malformed.append((line_no, f"implausible repeat count {repeat}", raw))
+                continue
         fm, am, im = FAILED_RE.match(msg), ACCEPTED_RE.match(msg), INVALID_RE.match(msg)
         if fm:
             event, result, g = "failed_login", "FAILURE", fm
@@ -112,14 +139,14 @@ def parse_lines(lines, year: int = 2026):
             malformed.append((line_no, f"invalid source IP '{ip}'", raw))
             continue
         port = g.groupdict().get("port")
-        rows.append({
+        rows.extend([{
             "line_no": line_no, "timestamp": ts, "host": m["host"], "pid": int(m["pid"]),
             "event": event, "result": result,
             "method": g.groupdict().get("method"),
-            "user": g["user"],
+            "user": g["user"].strip() or "<empty>",
             "invalid_user": bool(g.groupdict().get("invalid")) or event == "invalid_user",
             "src_ip": ip, "port": int(port) if port else pd.NA, "raw": raw,
-        })
+        }] * repeat)
 
     stats["auth_events"] = len(rows)
     stats["malformed"] = len(malformed)
