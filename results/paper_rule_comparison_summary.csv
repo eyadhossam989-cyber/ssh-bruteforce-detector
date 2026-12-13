@@ -1,0 +1,6 @@
+method,TP,FP,FN,TN,benign_clumsy,benign_nat,benign_normal,compromise,distributed,fast_bruteforce,password_spraying,slow_bruteforce,f1_mean,f1_sd
+Total failures >= 3 (baseline),300,288,0,2,37,10,241,20,160,60,30,30,0.676,0.003
+"Per IP, 5 in 600 s (Fail2ban defaults)",120,0,180,290,0,0,0,20,0,60,30,10,0.571,0.0
+"Per IP, 10 in 600 s",118,0,182,290,0,0,0,20,0,60,30,8,0.564,0.014
+"IP + user, 10 in 600 s (tuned)",280,0,20,290,0,0,0,20,160,60,30,10,0.966,0.012
+IP + user + slow rule,298,0,2,290,0,0,0,20,160,60,30,28,0.997,0.011

@@ -7,17 +7,25 @@
 4. Ablation: src_ip key only vs src_ip + user keys.
 5. Benign-login errors: benign IPs flagged, and benign accepted logins flagged
    as SUCCESS_AFTER_FAILURES.
+6. Extension: Rule 3 (slow attacks). Its threshold is tuned on the tune set. Because
+   the seed-22 results were already known when the rule was designed, it is NOT
+   scored there but on ten fresh logs (seeds 201-210) that nothing was tuned on.
+   The other methods are scored on the same ten logs to show run-to-run variation.
 Unit of evaluation: source IP (labels.csv gives ground truth per IP).
 """
 from __future__ import annotations
-import time
+import hashlib, platform, time
+from datetime import datetime
 from pathlib import Path
 import pandas as pd
+from . import __version__
 from .parser import parse_file, parse_lines
 from .detector import DetectorConfig, run_detection, flagged_ips
 
 WINDOWS = [60, 300, 600]
 THRESHOLDS = list(range(2, 13))
+SLOW_THRESHOLDS = list(range(5, 41, 5))
+FRESH_SEEDS = list(range(201, 211))
 RES = Path("results")
 
 
@@ -63,6 +71,72 @@ def sweep(events, labels, keys=("src_ip", "user")):
 
 def best(df):
     return df.sort_values(["f1", "FP", "threshold"], ascending=[False, True, False]).iloc[0]
+
+
+def tune_slow(events, labels, cfg):
+    """Pick Rule 3's threshold on the tune set with the same selection rule as Rule 1."""
+    rows = []
+    for n in SLOW_THRESHOLDS:
+        c = DetectorConfig(cfg.window_seconds, cfg.fail_threshold, slow_threshold=n)
+        rows.append(dict(threshold=n, **metrics(flagged_ips(run_detection(events, c)), labels)))
+    df = pd.DataFrame(rows); df.to_csv(RES / "tune_slow_rule.csv", index=False)
+    return int(best(df).threshold)
+
+
+def fresh_seed_study(cfg, slow_n, baseline_n):
+    """Score every fixed configuration on ten logs that were never used for tuning."""
+    w, t = cfg.window_seconds, cfg.fail_threshold
+    configs = {f"Tuned ({w}s, {t})": cfg, "Default (300s, 5)": DetectorConfig(300, 5),
+               f"Tuned, IP key only": DetectorConfig(w, t, keys=("src_ip",)),
+               f"Tuned + slow rule ({slow_n} in 6 h)": DetectorConfig(w, t, slow_threshold=slow_n)}
+    from .synth import generate
+    rows = []
+    for seed in FRESH_SEEDS:
+        lines, lab = generate(seed)
+        ev, _, _ = parse_lines(lines)
+        lab = pd.DataFrame(lab, columns=["ip", "label", "scenario"])
+        slow = set(lab.loc[lab.scenario == "slow_bruteforce", "ip"])
+        preds = {name: flagged_ips(run_detection(ev, c)) for name, c in configs.items()}
+        preds[f"Baseline: total failures/IP >= {baseline_n}"] = naive_baseline(ev, baseline_n)
+        for name, pred in preds.items():
+            rows.append(dict(seed=seed, method=name, **metrics(pred, lab),
+                             slow_found=len(pred & slow), slow_total=len(slow)))
+    df = pd.DataFrame(rows); df.to_csv(RES / "fresh_seeds.csv", index=False)
+    summary = df.groupby("method", sort=False).agg(
+        TP=("TP", "sum"), FP=("FP", "sum"), FN=("FN", "sum"), TN=("TN", "sum"),
+        precision_mean=("precision", "mean"), recall_mean=("recall", "mean"),
+        f1_mean=("f1", "mean"), f1_sd=("f1", "std"), f1_min=("f1", "min"), f1_max=("f1", "max"),
+        slow_found=("slow_found", "sum"), slow_total=("slow_total", "sum")).round(3).reset_index()
+    summary.to_csv(RES / "fresh_seeds_summary.csv", index=False)
+    return summary
+
+
+def write_experiment_log(cfg, slow_n, baseline_n, perf):
+    """Record provenance, versions and parameters so that a run can be repeated."""
+    import numpy, matplotlib
+    sha = {f: hashlib.sha256(Path(f).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+           for f in ("data/tune_auth.log", "data/tune_labels.csv", "data/test_auth.log", "data/test_labels.csv")}
+    out = ["# Experiment log (written by `python -m ssh_detector evaluate`)", "",
+           f"- Run finished: {datetime.now():%Y-%m-%d %H:%M} local time",
+           f"- Detector version: {__version__}",
+           f"- Python {platform.python_version()}, pandas {pd.__version__}, numpy {numpy.__version__}, "
+           f"matplotlib {matplotlib.__version__}, {platform.system()} {platform.release()}", "",
+           "## Data provenance", "",
+           "All logs are synthetic, produced by `ssh_detector/synth.py`. Nothing was excluded.", "",
+           "| File | Seed | SHA-256 (LF line endings) |", "|---|---|---|"]
+    out += [f"| {f} | {11 if 'tune' in f else 22} | `{h}` |" for f, h in sha.items()]
+    out += [f"| generated in memory | {FRESH_SEEDS[0]}-{FRESH_SEEDS[-1]} | fresh evaluation logs |",
+            "| generated in memory | 100-119 | performance test only |", "",
+            "## Parameters", "",
+            f"- Sweep: windows {WINDOWS} s, thresholds {THRESHOLDS[0]}-{THRESHOLDS[-1]}",
+            "- Selection: best F1 on the tune set, then fewer false positives, then the higher threshold",
+            f"- Selected: window {cfg.window_seconds} s, threshold {cfg.fail_threshold}",
+            f"- Baseline selected: total failures per IP >= {baseline_n}",
+            f"- Slow rule: tried {SLOW_THRESHOLDS} failures in 6 h, selected {slow_n}", "",
+            "## Performance on this machine", "",
+            f"- {perf['lines']} lines: parse {perf['parse_s']} s, detect {perf['detect_s']} s, "
+            f"{perf['lines_per_s']} lines/s"]
+    (RES / "experiment_log.md").write_text("\n".join(out) + "\n", encoding="utf-8")
 
 
 def main():
@@ -121,6 +195,12 @@ def main():
                 lines_per_s=int(len(lines) / (t2 - t0)))
     pd.DataFrame([perf]).to_csv(RES / "performance.csv", index=False)
     print("[perf]", perf)
+
+    # extension and robustness: ten fresh logs
+    slow_n = tune_slow(tune_ev, tune_lab, cfg)
+    print(f"[tune] slow rule: {slow_n} failures in 6 h")
+    print(fresh_seed_study(cfg, slow_n, int(bl_best.N)).to_string(index=False))
+    write_experiment_log(cfg, slow_n, int(bl_best.N), perf)
     _charts(sw, sens, int(b.window))
 
 
@@ -128,10 +208,12 @@ def _charts(sw, sens, window):
     import matplotlib; matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
-    for w in WINDOWS:
+    # different line styles and sizes keep overlapping series visible, also in greyscale
+    for w, style in zip(WINDOWS, [dict(ls=":", marker="^", lw=2), dict(ls="-", marker="o", lw=4, ms=9, alpha=.55),
+                                  dict(ls="--", marker="s", ms=4, color="black")]):
         d = sens[sens.window == w]
-        ax[0].plot(d.threshold, d.f1, marker="o", label=f"{w}s window")
-        ax[1].plot(d.threshold, d.benign_ips_flagged, marker="o", label=f"{w}s window")
+        ax[0].plot(d.threshold, d.f1, label=f"{w} s window", **style)
+        ax[1].plot(d.threshold, d.benign_ips_flagged, label=f"{w} s window", **style)
     ax[0].set(title="F1 vs threshold (test set)", xlabel="failure threshold", ylabel="F1"); ax[0].legend()
     ax[1].set(title="Benign IPs flagged vs threshold", xlabel="failure threshold", ylabel="benign IPs flagged")
     for a_ in ax: a_.grid(alpha=.3)

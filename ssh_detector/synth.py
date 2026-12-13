@@ -124,9 +124,9 @@ def generate(seed: int = 1, days: int = 14, start: datetime = datetime(2026, 11,
 
 def write_dataset(prefix: str, seed: int, **kw):
     lines, labels = generate(seed, **kw)
-    with open(f"{prefix}_auth.log", "w") as f:
+    with open(f"{prefix}_auth.log", "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
-    with open(f"{prefix}_labels.csv", "w") as f:
+    with open(f"{prefix}_labels.csv", "w", encoding="utf-8", newline="\n") as f:
         f.write("ip,label,scenario\n")
         for ip, lab, sc in labels:
             f.write(f"{ip},{lab},{sc}\n")
