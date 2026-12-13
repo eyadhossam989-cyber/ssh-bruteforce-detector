@@ -1,0 +1,9 @@
+scenario,ips,flagged
+benign_clumsy,4,0
+benign_nat,1,0
+benign_normal,24,1
+compromise,2,2
+distributed,16,16
+fast_bruteforce,6,6
+password_spraying,3,3
+slow_bruteforce,3,1
